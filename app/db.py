@@ -67,7 +67,65 @@ CREATE TABLE IF NOT EXISTS readings (
     UNIQUE(segment_id, reading_key)
 );
 CREATE INDEX IF NOT EXISTS ix_readings_seg ON readings(segment_id);
+
+-- ---------------------------------------------------------------------------
+-- deposit (held against a whole reservation) and payment-gateway bookkeeping
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS deposit_requests (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_key          TEXT    NOT NULL UNIQUE,
+    artwork_id           INTEGER NOT NULL REFERENCES artworks(id),
+    requested_start      INTEGER NOT NULL,
+    requested_end        INTEGER NOT NULL,
+    max_illuminance      INTEGER NOT NULL CHECK (max_illuminance >= 0),
+    deposit_amount       INTEGER NOT NULL CHECK (deposit_amount > 0),
+    status               TEXT    NOT NULL,
+    charge_operation_id  TEXT,
+    charge_id            TEXT,
+    reservation_id       INTEGER UNIQUE REFERENCES reservations(id),
+    refund_operation_id  TEXT,
+    last_error           TEXT,
+    created_at           TEXT    NOT NULL,
+    updated_at           TEXT    NOT NULL,
+    CHECK (requested_end > requested_start),
+    CHECK (status IN ('charging', 'payment_failed', 'admitting', 'reserved',
+                      'refunding', 'refund_failed', 'refunded'))
+);
+CREATE INDEX IF NOT EXISTS ix_deposit_artwork ON deposit_requests(artwork_id);
+
+CREATE TABLE IF NOT EXISTS gateway_operations (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_key         TEXT    NOT NULL UNIQUE,
+    kind                  TEXT    NOT NULL CHECK (kind IN ('charge', 'refund')),
+    amount                INTEGER NOT NULL CHECK (amount > 0),
+    operation_id          TEXT,
+    charge_id             TEXT,
+    status                TEXT    NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending', 'submitted', 'unknown',
+                                            'succeeded', 'failed')),
+    deposit_request_id    INTEGER NOT NULL REFERENCES deposit_requests(id),
+    last_error            TEXT,
+    created_at            TEXT    NOT NULL,
+    updated_at            TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_gateway_deposit ON gateway_operations(deposit_request_id);
+-- At most one *live* (non-terminal) refund per deposit: duplicate
+-- suspension/cancel events or concurrent syncs cannot open a second refund
+-- while one is in flight.  Failed attempts stay on record and each retry gets
+-- a fresh row with a new idempotency key.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_gateway_live_refund_per_deposit
+    ON gateway_operations(deposit_request_id)
+    WHERE kind = 'refund' AND status NOT IN ('succeeded', 'failed');
 """
+
+# Columns added after the first release; applied lazily so existing database
+# files keep working and historical non-deposit reservations are untouched.
+_ADDED_COLUMNS = {
+    "reservations": [
+        ("deposit_request_id", "INTEGER REFERENCES deposit_requests(id)"),
+    ],
+}
 
 
 class Database:
@@ -77,7 +135,14 @@ class Database:
         self.path = str(path)
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, isolation_level=None, timeout=30)
+        # check_same_thread=False: each request opens its own short-lived
+        # connection, but FastAPI/TestClient may dispatch the dependency and
+        # the endpoint body on different worker threads.  BEGIN IMMEDIATE plus
+        # busy_timeout serialise writers; connections are never shared between
+        # concurrent requests.
+        conn = sqlite3.connect(
+            self.path, isolation_level=None, timeout=30, check_same_thread=False
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
@@ -91,5 +156,19 @@ class Database:
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            self._migrate(conn)
         finally:
             conn.close()
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        # Replace the original "one refund row per deposit" index with one that
+        # only constrains live (non-terminal) refunds, allowing failed-attempt
+        # history and fresh retries.
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(gateway_operations)")}
+        if "ux_gateway_one_refund_per_deposit" in indexes:
+            conn.execute("DROP INDEX ux_gateway_one_refund_per_deposit")
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

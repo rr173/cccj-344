@@ -7,13 +7,16 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import service
+from . import deposits, service
 from .config import Settings
 from .db import Database
 from .errors import DomainError
+from .gateway import PaymentGateway
 from .models import (
     ArtworkCreate,
     CloseRequest,
+    DepositRequestCreate,
+    GatewayCallback,
     OpenRequest,
     PeriodCreate,
     ReadingCreate,
@@ -26,14 +29,16 @@ from .models import (
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     database = Database(settings.db_path)
+    gateway = PaymentGateway(settings.gateway_url, settings.gateway_timeout)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         database.init()
         yield
 
-    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.0", lifespan=lifespan)
+    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.1", lifespan=lifespan)
     app.state.database = database
+    app.state.gateway = gateway
 
     @app.exception_handler(DomainError)
     async def _domain_error(_: Request, exc: DomainError):
@@ -53,6 +58,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 yield conn
         finally:
             conn.close()
+        # Gateway work happens strictly after the SQLite commit and only for
+        # operations that have never been POSTed (typically the refund this
+        # request just enqueued).  A blocked/slow gateway on an unrelated
+        # artwork therefore never holds the database lock or stalls this
+        # request; anything left unknown is recovered via the sync endpoints.
+        try:
+            deposits.drive_unposted(database, gateway)
+        except Exception:  # pragma: no cover - sync endpoints recover
+            pass
 
     @app.get("/health")
     def health():
@@ -152,6 +166,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def reconcile(artwork_id: int, conn=Depends(write_conn)):
         service.get_artwork(conn, artwork_id)
         return service.reconcile(conn, artwork_id)
+
+    # -- deposit-backed reservations ---------------------------------------
+
+    @app.post("/artworks/{artwork_id}/deposit-requests", status_code=202)
+    def create_deposit_request(artwork_id: int, body: DepositRequestCreate):
+        # 202: the request may still be processing; its final state is always
+        # queryable and every request ends as exactly one reservation with the
+        # money held, or no reservation with nothing held / fully refunded.
+        data, _created = deposits.submit_deposit(
+            app.state.database,
+            app.state.gateway,
+            request_key=body.request_key,
+            artwork_id=artwork_id,
+            start=body.start_minute,
+            end=body.end_minute,
+            max_illuminance=body.max_illuminance,
+            deposit_amount=body.deposit_amount,
+        )
+        return data
+
+    @app.get("/deposit-requests")
+    def read_all_deposit_requests(conn=Depends(get_conn)):
+        rows = deposits.list_deposit_requests(conn)
+        return [deposits.serialize_deposit_request(conn, row) for row in rows]
+
+    @app.get("/artworks/{artwork_id}/deposit-requests")
+    def read_artwork_deposit_requests(artwork_id: int, conn=Depends(get_conn)):
+        service.get_artwork(conn, artwork_id)
+        return [
+            deposits.serialize_deposit_request(conn, row)
+            for row in deposits.list_deposit_requests(conn, artwork_id)
+        ]
+
+    @app.get("/deposit-requests/{deposit_request_id}")
+    def read_deposit_request(deposit_request_id: int, conn=Depends(get_conn)):
+        # Best-effort GET reconciliation before answering, so a refund/charge
+        # that already settled on the gateway is reflected immediately without
+        # a separate sync call.  Never blocks: only GETs are attempted.
+        try:
+            deposits.reconcile_submitted(database, gateway, deposit_request_id)
+        except Exception:  # pragma: no cover - reads must still succeed
+            pass
+        return deposits.serialize_deposit_request(
+            conn, deposits.get_deposit_request(conn, deposit_request_id)
+        )
+
+    @app.post("/deposit-requests/{deposit_request_id}/sync")
+    def sync_deposit_request(deposit_request_id: int):
+        # Explicit recovery: re-drive this request's unsettled gateway
+        # operations. Safe to call repeatedly; converges once the gateway is
+        # reachable again.
+        return deposits.sync_one(
+            app.state.database, app.state.gateway, deposit_request_id
+        )
+
+    @app.post("/sync")
+    def sync_all():
+        # Re-drive every unsettled operation (charges, refunds) and enqueue any
+        # refund obligation whose enclosing transaction died early.
+        return deposits.drive(app.state.database, app.state.gateway)
+
+    @app.post("/payment-callbacks", status_code=202)
+    def payment_callback(body: GatewayCallback):
+        # Notifications are hints; the gateway GET remains the authority.
+        return deposits.handle_callback(
+            app.state.database, app.state.gateway, body.operation_id
+        )
 
     return app
 

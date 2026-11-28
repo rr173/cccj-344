@@ -73,3 +73,25 @@ class CloseRequest(BaseModel):
 
 class ShortenRequest(BaseModel):
     new_end_minute: int
+
+
+class DepositRequestCreate(BaseModel):
+    # Client-chosen idempotency key: same key + same body returns the same
+    # business request; the same key with a different body is rejected.
+    request_key: str = Field(min_length=1)
+    start_minute: int
+    end_minute: int
+    max_illuminance: int = Field(ge=0)
+    deposit_amount: int = Field(ge=1)  # positive integer deposit
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.end_minute <= self.start_minute:
+            raise ValueError("end_minute must be greater than start_minute")
+        return self
+
+
+class GatewayCallback(BaseModel):
+    # The gateway may send only the operation id; notifications can repeat,
+    # arrive out of order or be lost.
+    operation_id: str = Field(min_length=1)

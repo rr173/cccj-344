@@ -30,6 +30,10 @@ CONFLICTING_STATUSES = ("reserved", "open", "closed")
 
 @contextmanager
 def transaction(conn: sqlite3.Connection):
+    """Run BEGIN IMMEDIATE .. COMMIT.  Refund obligations enqueued during the
+    transaction are persisted in the same commit; the HTTP layer discovers and
+    drives them afterwards, so no in-memory bucket has to cross the FastAPI
+    dependency-generator boundary."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -264,9 +268,21 @@ def _split_to_periods(periods: list[sqlite3.Row], start: int, end: int) -> list[
     return pieces
 
 
-def create_reservation(
-    conn: sqlite3.Connection, artwork_id: int, start: int, end: int, max_illuminance: int
+def _admit_reservation(
+    conn: sqlite3.Connection,
+    artwork_id: int,
+    start: int,
+    end: int,
+    max_illuminance: int,
+    deposit_request_id: int | None = None,
 ) -> dict:
+    """Validate and write a reservation plus its split segments.
+
+    Shared by the historical no-deposit entry (``deposit_request_id is None``)
+    and by deposit-backed admission, so the exposure arithmetic, overlap rules
+    and splitting order stay identical.  A deposit-backed reservation carries
+    its deposit request id; historical rows keep NULL.
+    """
     get_artwork(conn, artwork_id)
     if end <= start:
         raise DomainError(422, "计划结束必须晚于开始")
@@ -306,9 +322,10 @@ def create_reservation(
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute(
         """INSERT INTO reservations(artwork_id, requested_start, requested_end,
-                                     max_illuminance, status, created_at)
-           VALUES (?,?,?,?, 'active', ?)""",
-        (artwork_id, start, end, max_illuminance, now),
+                                     max_illuminance, status, created_at,
+                                     deposit_request_id)
+           VALUES (?,?,?,?, 'active', ?, ?)""",
+        (artwork_id, start, end, max_illuminance, now, deposit_request_id),
     )
     reservation_id = int(cur.lastrowid)
     segment_ids = []
@@ -326,8 +343,16 @@ def create_reservation(
         "requested_start": start,
         "requested_end": end,
         "max_illuminance": max_illuminance,
+        "deposit_request_id": deposit_request_id,
         "segments": [serialize_segment(conn, get_segment(conn, sid)) for sid in segment_ids],
     }
+
+
+def create_reservation(
+    conn: sqlite3.Connection, artwork_id: int, start: int, end: int, max_illuminance: int
+) -> dict:
+    # Historical entry: no deposit, exactly the original behaviour.
+    return _admit_reservation(conn, artwork_id, start, end, max_illuminance, None)
 
 
 def _derived_reservation_status(segments: list[sqlite3.Row]) -> str:
@@ -365,6 +390,9 @@ def list_reservations(conn: sqlite3.Connection, artwork_id: int) -> list[dict]:
                 "max_illuminance": row["max_illuminance"],
                 "status": _derived_reservation_status(segments),
                 "created_at": row["created_at"],
+                # NULL for historical no-deposit reservations; set for every
+                # reservation created through a deposit request.
+                "deposit_request_id": row["deposit_request_id"],
                 "segments": [serialize_segment(conn, s) for s in segments],
             }
         )
@@ -435,11 +463,97 @@ def reconcile(conn: sqlite3.Connection, artwork_id: int) -> dict:
                 )
             flagged.append(segment["id"])
 
-    return {"suspended_segments": suspended, "manual_review_segments": flagged}
+    # Segments that just became suspended/canceled may settle a whole
+    # deposit-backed reservation: enqueue its full refund inside this same
+    # transaction.  This is the single hook shared by open, readings, close,
+    # shorten, cancel and reading corrections (all of which call reconcile).
+    refund_due = enqueue_due_refunds(conn, artwork_id)
+
+    return {
+        "suspended_segments": suspended,
+        "manual_review_segments": flagged,
+        "refund_due_deposit_ids": refund_due,
+    }
 
 
 def _reconcile(conn: sqlite3.Connection, artwork_id: int) -> dict:
     return reconcile(conn, artwork_id)
+
+
+# ---------------------------------------------------------------------------
+# deposit refund eligibility
+# ---------------------------------------------------------------------------
+
+# Segment states in which the paper is still committed to the case: either it
+# has not started or the case is currently open.  While any such segment of a
+# deposit-backed reservation exists, its deposit must not be refunded.  A
+# segment settles (and stops holding the deposit) once it is closed, canceled
+# or suspended — including suspensions caused by reading corrections.
+ACTIVE_SEGMENT_STATUSES = ("reserved", "open")
+
+
+def deposit_refund_due(conn: sqlite3.Connection, deposit_request_id: int) -> bool:
+    """A full refund becomes due only when every segment of the reservation
+    backed by this deposit is closed, canceled or suspended.
+
+    Open segments can never be faked closed to reach this state, and reserved
+    segments keep the deposit held.
+    """
+    row = conn.execute(
+        "SELECT reservation_id FROM deposit_requests WHERE id = ?",
+        (deposit_request_id,),
+    ).fetchone()
+    if row is None or row["reservation_id"] is None:
+        return False
+    active = conn.execute(
+        f"""SELECT 1 FROM segments
+            WHERE reservation_id = ?
+              AND status IN ({','.join('?' * len(ACTIVE_SEGMENT_STATUSES))})
+            LIMIT 1""",
+        (row["reservation_id"], *ACTIVE_SEGMENT_STATUSES),
+    ).fetchone()
+    return active is None
+
+
+def list_refund_due_deposits(conn: sqlite3.Connection, artwork_id: int | None = None) -> list[int]:
+    """Deposit requests whose money is still held although every segment has
+    settled.  Refund operations for these are enqueued inside the same
+    transaction that changed segment state, so the obligation can never be
+    lost by a crash between the segment update and the refund request.
+    """
+    sql = """
+        SELECT d.id AS id, d.reservation_id AS reservation_id
+        FROM deposit_requests d
+        WHERE d.reservation_id IS NOT NULL
+          AND d.status IN ('reserved', 'refund_failed')
+          AND NOT EXISTS (
+              SELECT 1 FROM segments s
+              WHERE s.reservation_id = d.reservation_id
+                AND s.status IN ('reserved', 'open')
+          )
+    """
+    params: tuple = ()
+    if artwork_id is not None:
+        sql += " AND d.artwork_id = ?"
+        params = (artwork_id,)
+    return [row["id"] for row in conn.execute(sql, params).fetchall()]
+
+
+def enqueue_due_refunds(conn: sqlite3.Connection, artwork_id: int | None = None) -> list[int]:
+    """Create the single refund gateway operation for every due deposit.
+
+    Imported lazily to avoid a circular import at module load.  At most one
+    refund operation exists per deposit (unique partial index), so repeated
+    suspension/cancel events — including duplicate budget suspensions — cannot
+    refund the same money twice; the gateway additionally caps cumulative
+    refunds per charge_id as a second line of defence.
+    """
+    from . import deposits
+
+    due = list_refund_due_deposits(conn, artwork_id)
+    for deposit_request_id in due:
+        deposits.ensure_refund_operation(conn, deposit_request_id)
+    return due
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +571,26 @@ def open_segment(conn: sqlite3.Connection, segment_id: int, opened_at: int, conf
     if not (segment["start_minute"] <= opened_at < segment["end_minute"]):
         raise DomainError(422, "开柜时间必须落在本展段时间内")
 
+    # Deposit guard: a case may open only while its whole-reservation deposit
+    # is actually held.  A refund that is in flight, failed (money may already
+    # be moving back) or completed forbids opening — money returned and an
+    # openable case must never coexist.  Historical reservations have no
+    # deposit row and keep their original behaviour.
+    reservation = conn.execute(
+        "SELECT deposit_request_id FROM reservations WHERE id = ?",
+        (segment["reservation_id"],),
+    ).fetchone()
+    if reservation is not None and reservation["deposit_request_id"] is not None:
+        deposit = conn.execute(
+            "SELECT status FROM deposit_requests WHERE id = ?",
+            (reservation["deposit_request_id"],),
+        ).fetchone()
+        if deposit is None or deposit["status"] != "reserved":
+            raise DomainError(
+                409,
+                f"该预约的押金未处于持有状态（押金请求 {reservation['deposit_request_id']} "
+                f"状态为 {deposit['status'] if deposit is not None else 'missing'}），不能开柜",
+            )
     artwork = get_artwork(conn, segment["artwork_id"])
     usage = _usage_by_period(conn, segment["artwork_id"])
     if usage.get(segment["period_id"], 0) > artwork["budget_per_period"]:
