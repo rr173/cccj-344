@@ -128,6 +128,7 @@ def serialize_deposit_request(
         "max_illuminance": row["max_illuminance"],
         "deposit_amount": row["deposit_amount"],
         "status": row["status"],
+        "venue": row["venue"],
         "charge_operation_id": row["charge_operation_id"],
         "charge_id": row["charge_id"],
         "reservation_id": row["reservation_id"],
@@ -168,6 +169,7 @@ def register_or_get(
     end: int,
     max_illuminance: int,
     deposit_amount: int,
+    venue: str | None = None,
 ) -> tuple[sqlite3.Row, bool]:
     """Insert a deposit request and its charge operation, or return the
     existing one.  Same key + same parameters is idempotent; a reused key with
@@ -187,16 +189,16 @@ def register_or_get(
     existing = get_deposit_request_by_key(conn, request_key)
     if existing is not None:
         return _match_or_conflict(existing, request_key, artwork_id, start, end,
-                                  max_illuminance, deposit_amount), False
+                                  max_illuminance, deposit_amount, venue), False
 
     now = _now()
     try:
         cur = conn.execute(
             """INSERT INTO deposit_requests(request_key, artwork_id, requested_start,
                                             requested_end, max_illuminance, deposit_amount,
-                                            status, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,'charging',?,?)""",
-            (request_key, artwork_id, start, end, max_illuminance, deposit_amount, now, now),
+                                            status, created_at, updated_at, venue)
+               VALUES (?,?,?,?,?,?,'charging',?,?,?)""",
+            (request_key, artwork_id, start, end, max_illuminance, deposit_amount, now, now, venue),
         )
     except sqlite3.IntegrityError as exc:
         # Lost the race to create this request_key.  The current transaction is
@@ -236,6 +238,7 @@ def _match_or_conflict(
     end: int,
     max_illuminance: int,
     deposit_amount: int,
+    venue: str | None = None,
 ) -> sqlite3.Row:
     mismatch = (
         existing["artwork_id"] != artwork_id
@@ -243,6 +246,7 @@ def _match_or_conflict(
         or existing["requested_end"] != end
         or existing["max_illuminance"] != max_illuminance
         or existing["deposit_amount"] != deposit_amount
+        or existing["venue"] != venue
     )
     if mismatch:
         raise DomainError(
@@ -453,6 +457,7 @@ def _apply_gateway_result(
                 deposit["requested_end"],
                 deposit["max_illuminance"],
                 deposit_request_id=deposit["id"],
+                venue=deposit["venue"],
             )
         except DomainError as exc:
             # Money is in but the quota is gone: hold nothing, refund in full.
@@ -657,6 +662,7 @@ def submit_deposit(
     end: int,
     max_illuminance: int,
     deposit_amount: int,
+    venue: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Register (or return the idempotent twin of) a deposit request and try
     to advance it immediately.  Never raises on gateway trouble: the caller
@@ -674,6 +680,7 @@ def submit_deposit(
                         end=end,
                         max_illuminance=max_illuminance,
                         deposit_amount=deposit_amount,
+                        venue=venue,
                     )
                     snapshot = serialize_deposit_request(conn, row)
             except _RequestKeyRace:

@@ -26,6 +26,9 @@ class ReservationCreate(BaseModel):
     start_minute: int
     end_minute: int
     max_illuminance: int = Field(ge=0)
+    # Optional fixed museum for later case opening / transport planning.
+    # Ignored by artworks not under transport management.
+    venue: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _ordered(self):
@@ -37,6 +40,9 @@ class ReservationCreate(BaseModel):
 class OpenRequest(BaseModel):
     opened_at: int
     confirmed_by: str = Field(min_length=1)
+    # Required for transport-managed artworks; optional for the historical
+    # non-managed flow, whose behaviour is unchanged.
+    venue: str | None = Field(default=None, min_length=1)
 
 
 class ReadingCreate(BaseModel):
@@ -83,6 +89,8 @@ class DepositRequestCreate(BaseModel):
     end_minute: int
     max_illuminance: int = Field(ge=0)
     deposit_amount: int = Field(ge=1)  # positive integer deposit
+    # Optional fixed museum (see ReservationCreate.venue).
+    venue: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _ordered(self):
@@ -95,3 +103,56 @@ class GatewayCallback(BaseModel):
     # The gateway may send only the operation id; notifications can repeat,
     # arrive out of order or be lost.
     operation_id: str = Field(min_length=1)
+
+
+# ---------------------------------------------------------------------------
+# cross-museum transport
+# ---------------------------------------------------------------------------
+
+
+class TripCreate(BaseModel):
+    origin_museum: str = Field(min_length=1)
+    destination_museum: str = Field(min_length=1)
+    depart_minute: int
+    arrive_minute: int
+    capacity: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.arrive_minute <= self.depart_minute:
+            raise ValueError("arrive_minute must be greater than depart_minute")
+        if self.origin_museum == self.destination_museum:
+            raise ValueError("origin_museum must differ from destination_museum")
+        return self
+
+
+class EnrollCreate(BaseModel):
+    custody_museum: str = Field(min_length=1)
+    as_of_minute: int
+
+
+class PlanPublishRequest(BaseModel):
+    # Client idempotency key for the batch publication; optional.
+    request_key: str | None = Field(default=None, min_length=1)
+    artwork_ids: list[int] = Field(min_length=1)
+    schedule_minute: int
+
+
+class ReservationVenueRequest(BaseModel):
+    venue: str = Field(min_length=1)
+
+
+class ShipmentRequest(BaseModel):
+    request_key: str = Field(min_length=1)
+    artwork_id: int
+    trip_id: int
+    shipped_minute: int
+    confirmed_by: str = Field(min_length=1)
+
+
+class ReceiptRequest(BaseModel):
+    request_key: str = Field(min_length=1)
+    artwork_id: int
+    trip_id: int
+    received_minute: int
+    confirmed_by: str = Field(min_length=1)

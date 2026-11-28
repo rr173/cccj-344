@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import deposits, service
+from . import deposits, service, transport
 from .config import Settings
 from .db import Database
 from .errors import DomainError
@@ -16,13 +16,19 @@ from .models import (
     ArtworkCreate,
     CloseRequest,
     DepositRequestCreate,
+    EnrollCreate,
     GatewayCallback,
     OpenRequest,
     PeriodCreate,
+    PlanPublishRequest,
     ReadingCreate,
     ReadingReplace,
+    ReceiptRequest,
     ReservationCreate,
+    ReservationVenueRequest,
+    ShipmentRequest,
     ShortenRequest,
+    TripCreate,
 )
 
 
@@ -36,7 +42,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database.init()
         yield
 
-    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.1", lifespan=lifespan)
+    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.2", lifespan=lifespan)
     app.state.database = database
     app.state.gateway = gateway
 
@@ -102,7 +108,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/artworks/{artwork_id}/reservations", status_code=201)
     def create_reservation(artwork_id: int, body: ReservationCreate, conn=Depends(write_conn)):
         return service.create_reservation(
-            conn, artwork_id, body.start_minute, body.end_minute, body.max_illuminance
+            conn,
+            artwork_id,
+            body.start_minute,
+            body.end_minute,
+            body.max_illuminance,
+            body.venue,
         )
 
     @app.get("/artworks/{artwork_id}/reservations")
@@ -122,7 +133,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/segments/{segment_id}/open")
     def open_segment(segment_id: int, body: OpenRequest, conn=Depends(write_conn)):
-        return service.open_segment(conn, segment_id, body.opened_at, body.confirmed_by)
+        return service.open_segment(
+            conn, segment_id, body.opened_at, body.confirmed_by, body.venue
+        )
 
     @app.post("/segments/{segment_id}/readings", status_code=201)
     def add_reading(segment_id: int, body: ReadingCreate, conn=Depends(write_conn)):
@@ -183,6 +196,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             end=body.end_minute,
             max_illuminance=body.max_illuminance,
             deposit_amount=body.deposit_amount,
+            venue=body.venue,
         )
         return data
 
@@ -232,6 +246,99 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Notifications are hints; the gateway GET remains the authority.
         return deposits.handle_callback(
             app.state.database, app.state.gateway, body.operation_id
+        )
+
+    # -- cross-museum transport --------------------------------------------
+
+    @app.post("/transport/trips", status_code=201)
+    def create_trip(body: TripCreate, conn=Depends(write_conn)):
+        return transport.register_trip(
+            conn,
+            origin_museum=body.origin_museum,
+            destination_museum=body.destination_museum,
+            depart_minute=body.depart_minute,
+            arrive_minute=body.arrive_minute,
+            capacity=body.capacity,
+        )
+
+    @app.get("/transport/trips")
+    def read_trips(conn=Depends(get_conn)):
+        return transport.list_trips(conn)
+
+    @app.get("/transport/trips/{trip_id}")
+    def read_trip(trip_id: int, conn=Depends(get_conn)):
+        return transport.serialize_trip(conn, transport.get_trip(conn, trip_id))
+
+    @app.post("/artworks/{artwork_id}/transport/enroll", status_code=201)
+    def enroll_artwork(artwork_id: int, body: EnrollCreate, conn=Depends(write_conn)):
+        return transport.enroll_artwork(
+            conn, artwork_id, body.custody_museum, body.as_of_minute
+        )
+
+    @app.get("/artworks/{artwork_id}/transport")
+    def read_transport_view(artwork_id: int, conn=Depends(get_conn)):
+        service.get_artwork(conn, artwork_id)
+        if not transport.is_enrolled(conn, artwork_id):
+            return {"artwork_id": artwork_id, "enrolled": False}
+        return transport.transport_view(conn, artwork_id)
+
+    @app.get("/artworks/{artwork_id}/transport/handovers")
+    def read_handovers(artwork_id: int, conn=Depends(get_conn)):
+        service.get_artwork(conn, artwork_id)
+        return transport.list_handovers(conn, artwork_id)
+
+    @app.get("/artworks/{artwork_id}/transport/custody")
+    def read_custody(artwork_id: int, conn=Depends(get_conn)):
+        service.get_artwork(conn, artwork_id)
+        return transport.current_custody(conn, artwork_id)
+
+    @app.put("/reservations/{reservation_id}/venue")
+    def put_reservation_venue(
+        reservation_id: int, body: ReservationVenueRequest, conn=Depends(write_conn)
+    ):
+        return transport.set_reservation_venue(conn, reservation_id, body.venue)
+
+    @app.post("/transport/plans", status_code=201)
+    def publish_transport_plan(body: PlanPublishRequest, conn=Depends(write_conn)):
+        # Whole-batch semantics: either a new version is published for every
+        # artwork in the batch, or this transaction rolls back and every prior
+        # arrangement stays in force.
+        return transport.publish_plan(
+            conn,
+            request_key=body.request_key,
+            artwork_ids=body.artwork_ids,
+            schedule_minute=body.schedule_minute,
+        )
+
+    @app.get("/transport/plans")
+    def read_transport_plans(conn=Depends(get_conn)):
+        return transport.list_plans(conn)
+
+    @app.get("/artworks/{artwork_id}/transport/plans")
+    def read_artwork_transport_plans(artwork_id: int, conn=Depends(get_conn)):
+        service.get_artwork(conn, artwork_id)
+        return transport.list_plans(conn, artwork_id)
+
+    @app.post("/transport/shipments", status_code=201)
+    def create_shipment(body: ShipmentRequest, conn=Depends(write_conn)):
+        return transport.confirm_shipment(
+            conn,
+            request_key=body.request_key,
+            artwork_id=body.artwork_id,
+            trip_id=body.trip_id,
+            shipped_minute=body.shipped_minute,
+            confirmed_by=body.confirmed_by,
+        )
+
+    @app.post("/transport/receipts", status_code=201)
+    def create_receipt(body: ReceiptRequest, conn=Depends(write_conn)):
+        return transport.confirm_receipt(
+            conn,
+            request_key=body.request_key,
+            artwork_id=body.artwork_id,
+            trip_id=body.trip_id,
+            received_minute=body.received_minute,
+            confirmed_by=body.confirmed_by,
         )
 
     return app

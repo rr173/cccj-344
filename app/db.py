@@ -117,6 +117,129 @@ CREATE INDEX IF NOT EXISTS ix_gateway_deposit ON gateway_operations(deposit_requ
 CREATE UNIQUE INDEX IF NOT EXISTS ux_gateway_live_refund_per_deposit
     ON gateway_operations(deposit_request_id)
     WHERE kind = 'refund' AND status NOT IN ('succeeded', 'failed');
+
+-- ---------------------------------------------------------------------------
+-- cross-museum transport management
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS transport_trips (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_museum    TEXT    NOT NULL,
+    destination_museum TEXT  NOT NULL,
+    depart_minute    INTEGER NOT NULL,
+    arrive_minute    INTEGER NOT NULL,
+    capacity         INTEGER NOT NULL CHECK (capacity > 0),
+    CHECK (arrive_minute > depart_minute),
+    CHECK (origin_museum <> destination_museum)
+);
+CREATE INDEX IF NOT EXISTS ix_trips_route ON transport_trips(origin_museum, destination_museum);
+
+-- Enrolling an artwork switches it into transport management.  Enrolment is a
+-- one-time registration of the museum currently holding the paper and the
+-- minute at which that custody fact is known; it is refused while a case is
+-- open, because an open segment must close before the paper can travel.
+CREATE TABLE IF NOT EXISTS transport_enrollments (
+    artwork_id        INTEGER PRIMARY KEY REFERENCES artworks(id),
+    custody_museum    TEXT    NOT NULL,
+    enrolled_minute   INTEGER NOT NULL,
+    created_at        TEXT    NOT NULL
+);
+
+-- Append-only custody facts.  Every shipment (leaving a museum) and every
+-- receipt (accepted at a museum) writes one row.  The latest row is the
+-- authoritative current custody location; an enrolled artwork without any
+-- handover is held at its enrolment museum.
+CREATE TABLE IF NOT EXISTS custody_records (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    artwork_id    INTEGER NOT NULL REFERENCES artworks(id),
+    museum        TEXT    NOT NULL,
+    record_minute INTEGER NOT NULL,
+    kind          TEXT    NOT NULL CHECK (kind IN ('enroll', 'shipment', 'receipt')),
+    booking_id    INTEGER REFERENCES transport_bookings(id),
+    confirmed_by  TEXT    NOT NULL,
+    created_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_custody_artwork ON custody_records(artwork_id, id);
+
+-- One row per published arrangement for a batch.  Versions are globally
+-- monotonic; a later plan containing an artwork supersedes that artwork's
+-- earlier bookings (the old rows are marked released, never deleted).
+CREATE TABLE IF NOT EXISTS transport_plans (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    version         INTEGER NOT NULL UNIQUE,
+    schedule_minute INTEGER NOT NULL,
+    created_at      TEXT    NOT NULL
+);
+
+-- Batch membership of each published plan, kept separately from bookings so an
+-- artwork whose feasible chain is empty still appears in the arrangement.
+CREATE TABLE IF NOT EXISTS transport_plan_artworks (
+    plan_id    INTEGER NOT NULL REFERENCES transport_plans(id),
+    artwork_id INTEGER NOT NULL REFERENCES artworks(id),
+    PRIMARY KEY (plan_id, artwork_id)
+);
+
+-- Idempotency for batch plan publications: same key + same body returns the
+-- originally published version; same key with another body is rejected.
+CREATE TABLE IF NOT EXISTS plan_requests (
+    request_key     TEXT PRIMARY KEY,
+    plan_id         INTEGER NOT NULL REFERENCES transport_plans(id),
+    schedule_minute INTEGER NOT NULL,
+    payload_json    TEXT NOT NULL,
+    created_at      TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transport_bookings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id       INTEGER NOT NULL REFERENCES transport_plans(id),
+    artwork_id    INTEGER NOT NULL REFERENCES artworks(id),
+    trip_id       INTEGER NOT NULL REFERENCES transport_trips(id),
+    leg_index     INTEGER NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'booked'
+                  CHECK (status IN ('booked', 'shipped', 'received', 'released')),
+    CHECK (leg_index >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_bookings_trip ON transport_bookings(trip_id);
+CREATE INDEX IF NOT EXISTS ix_bookings_artwork ON transport_bookings(artwork_id, plan_id);
+-- One trip holds at most one seat per artwork, and only among live bookings:
+-- released rows are history and must not block a re-plan that books the same
+-- trip again in a later version.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_bookings_live_art_trip
+    ON transport_bookings(artwork_id, trip_id)
+    WHERE status IN ('booked', 'shipped', 'received');
+
+CREATE TABLE IF NOT EXISTS shipments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    booking_id     INTEGER NOT NULL UNIQUE REFERENCES transport_bookings(id),
+    artwork_id     INTEGER NOT NULL REFERENCES artworks(id),
+    trip_id        INTEGER NOT NULL REFERENCES transport_trips(id),
+    shipped_minute INTEGER NOT NULL,
+    confirmed_by   TEXT    NOT NULL,
+    created_at     TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_shipments_artwork ON shipments(artwork_id);
+
+CREATE TABLE IF NOT EXISTS receipts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment_id     INTEGER NOT NULL UNIQUE REFERENCES shipments(id),
+    artwork_id      INTEGER NOT NULL REFERENCES artworks(id),
+    trip_id         INTEGER NOT NULL REFERENCES transport_trips(id),
+    received_minute INTEGER NOT NULL,
+    confirmed_by    TEXT    NOT NULL,
+    created_at      TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_receipts_artwork ON receipts(artwork_id);
+
+-- Handover requests are idempotent on the client-chosen request key: the same
+-- key replays the same shipment/receipt exactly once; the same key with a
+-- different payload is rejected.
+CREATE TABLE IF NOT EXISTS handover_idempotency (
+    request_key   TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('shipment', 'receipt')),
+    target_id     INTEGER NOT NULL,
+    payload_json  TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
 # Columns added after the first release; applied lazily so existing database
@@ -124,6 +247,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_gateway_live_refund_per_deposit
 _ADDED_COLUMNS = {
     "reservations": [
         ("deposit_request_id", "INTEGER REFERENCES deposit_requests(id)"),
+        # Fixed museum used for later case opening and transport planning.
+        # NULL for reservations never given a venue (historical behaviour);
+        # managed artworks must have one on every still-valid segment.
+        ("venue", "TEXT"),
+    ],
+    "deposit_requests": [
+        ("venue", "TEXT"),
     ],
 }
 

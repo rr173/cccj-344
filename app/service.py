@@ -275,13 +275,16 @@ def _admit_reservation(
     end: int,
     max_illuminance: int,
     deposit_request_id: int | None = None,
+    venue: str | None = None,
 ) -> dict:
     """Validate and write a reservation plus its split segments.
 
     Shared by the historical no-deposit entry (``deposit_request_id is None``)
     and by deposit-backed admission, so the exposure arithmetic, overlap rules
     and splitting order stay identical.  A deposit-backed reservation carries
-    its deposit request id; historical rows keep NULL.
+    its deposit request id; historical rows keep NULL.  ``venue`` is an optional
+    fixed museum used by managed artworks for case opening and transport
+    planning; it stays NULL for the historical entry.
     """
     get_artwork(conn, artwork_id)
     if end <= start:
@@ -323,9 +326,9 @@ def _admit_reservation(
     cur = conn.execute(
         """INSERT INTO reservations(artwork_id, requested_start, requested_end,
                                      max_illuminance, status, created_at,
-                                     deposit_request_id)
-           VALUES (?,?,?,?, 'active', ?, ?)""",
-        (artwork_id, start, end, max_illuminance, now, deposit_request_id),
+                                     deposit_request_id, venue)
+           VALUES (?,?,?,?, 'active', ?, ?, ?)""",
+        (artwork_id, start, end, max_illuminance, now, deposit_request_id, venue),
     )
     reservation_id = int(cur.lastrowid)
     segment_ids = []
@@ -344,15 +347,23 @@ def _admit_reservation(
         "requested_end": end,
         "max_illuminance": max_illuminance,
         "deposit_request_id": deposit_request_id,
+        "venue": venue,
         "segments": [serialize_segment(conn, get_segment(conn, sid)) for sid in segment_ids],
     }
 
 
 def create_reservation(
-    conn: sqlite3.Connection, artwork_id: int, start: int, end: int, max_illuminance: int
+    conn: sqlite3.Connection,
+    artwork_id: int,
+    start: int,
+    end: int,
+    max_illuminance: int,
+    venue: str | None = None,
 ) -> dict:
-    # Historical entry: no deposit, exactly the original behaviour.
-    return _admit_reservation(conn, artwork_id, start, end, max_illuminance, None)
+    # Historical entry: no deposit, exactly the original behaviour.  ``venue``
+    # is optional and changes nothing for artworks not under transport
+    # management.
+    return _admit_reservation(conn, artwork_id, start, end, max_illuminance, None, venue)
 
 
 def _derived_reservation_status(segments: list[sqlite3.Row]) -> str:
@@ -393,6 +404,9 @@ def list_reservations(conn: sqlite3.Connection, artwork_id: int) -> list[dict]:
                 # NULL for historical no-deposit reservations; set for every
                 # reservation created through a deposit request.
                 "deposit_request_id": row["deposit_request_id"],
+                # Fixed museum for opening and transport planning; NULL when
+                # the reservation was never given one.
+                "venue": row["venue"],
                 "segments": [serialize_segment(conn, s) for s in segments],
             }
         )
@@ -561,7 +575,13 @@ def enqueue_due_refunds(conn: sqlite3.Connection, artwork_id: int | None = None)
 # ---------------------------------------------------------------------------
 
 
-def open_segment(conn: sqlite3.Connection, segment_id: int, opened_at: int, confirmed_by: str) -> dict:
+def open_segment(
+    conn: sqlite3.Connection,
+    segment_id: int,
+    opened_at: int,
+    confirmed_by: str,
+    venue: str | None = None,
+) -> dict:
     segment = get_segment(conn, segment_id)
     if segment["status"] != "reserved":
         raise DomainError(
@@ -570,6 +590,37 @@ def open_segment(conn: sqlite3.Connection, segment_id: int, opened_at: int, conf
         )
     if not (segment["start_minute"] <= opened_at < segment["end_minute"]):
         raise DomainError(422, "开柜时间必须落在本展段时间内")
+
+    # Transport-management guard: a managed artwork may open a case only at the
+    # reservation's fixed museum, while the paper is physically held there, and
+    # never before the latest physical custody fact.  Non-managed artworks keep
+    # their original behaviour (venue stays optional and ignored).
+    from . import transport
+
+    if transport.is_enrolled(conn, segment["artwork_id"]):
+        if not venue:
+            raise DomainError(422, "受管纸本开柜必须提供场馆")
+        reservation = conn.execute(
+            "SELECT venue FROM reservations WHERE id = ?", (segment["reservation_id"],)
+        ).fetchone()
+        if reservation is None or reservation["venue"] is None:
+            raise DomainError(
+                409,
+                "该预约尚未登记固定场馆，受管纸本不能开柜；请先补登场馆",
+            )
+        if venue != reservation["venue"]:
+            raise DomainError(
+                409,
+                f"开柜场馆 {venue} 与预约场馆 {reservation['venue']} 不符，不能开柜",
+            )
+        custody = transport.current_custody(conn, segment["artwork_id"])
+        if custody["museum"] != venue:
+            raise DomainError(
+                409,
+                f"纸本当前由 {custody['museum']} 保管，不能在 {venue} 开柜",
+            )
+        if opened_at < custody["as_of_minute"]:
+            raise DomainError(422, "开柜分钟不得早于最近的实际保管记录")
 
     # Deposit guard: a case may open only while its whole-reservation deposit
     # is actually held.  A refund that is in flight, failed (money may already
@@ -776,6 +827,10 @@ def serialize_segment(conn: sqlite3.Connection, segment: sqlite3.Row) -> dict:
     data["manual_review"] = bool(segment["manual_review"])
     data["commitment"] = commitment(segment)
     data["readings"] = [serialize_reading(r) for r in readings]
+    reservation = conn.execute(
+        "SELECT venue FROM reservations WHERE id = ?", (segment["reservation_id"],)
+    ).fetchone()
+    data["venue"] = reservation["venue"] if reservation is not None else None
     if segment["status"] == "closed":
         data["actual_exposure"] = closed_actual(segment, readings)
     elif segment["status"] == "open":
