@@ -240,6 +240,79 @@ CREATE TABLE IF NOT EXISTS handover_idempotency (
     payload_json  TEXT NOT NULL,
     created_at    TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- water-leak incident isolation
+-- ---------------------------------------------------------------------------
+
+-- A leak is identified by the museum's incident number.  Only the minute range
+-- is corrected; every correction is retained as an immutable revision.
+CREATE TABLE IF NOT EXISTS water_incidents (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_number TEXT NOT NULL UNIQUE,
+    museum          TEXT NOT NULL,
+    start_minute    INTEGER NOT NULL,
+    end_minute      INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    CHECK (end_minute > start_minute)
+);
+
+CREATE TABLE IF NOT EXISTS water_incident_revisions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id   INTEGER NOT NULL REFERENCES water_incidents(id),
+    revision_no   INTEGER NOT NULL,
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    registered_by TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE(incident_id, revision_no),
+    CHECK (end_minute > start_minute)
+);
+CREATE INDEX IF NOT EXISTS ix_water_revisions_incident
+    ON water_incident_revisions(incident_id, revision_no);
+
+-- A materialised evidence basis makes the identifier used in a clearance
+-- stable across ordinary queries and safe under concurrent release requests.
+-- Queries create one for each current positive hit; a later active row with
+-- the same hash is a new generation after the prior basis expired (including
+-- hit -> no hit -> hit again).
+CREATE TABLE IF NOT EXISTS water_incident_bases (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id      INTEGER NOT NULL REFERENCES water_incidents(id),
+    artwork_id       INTEGER NOT NULL REFERENCES artworks(id),
+    basis_key        TEXT NOT NULL,
+    basis_generation INTEGER NOT NULL CHECK (basis_generation >= 1),
+    status           TEXT NOT NULL CHECK (status IN ('active', 'stale')),
+    UNIQUE(incident_id, artwork_id, basis_key, basis_generation)
+);
+CREATE INDEX IF NOT EXISTS ix_water_bases_current
+    ON water_incident_bases(incident_id, artwork_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_water_active_basis_key
+    ON water_incident_bases(incident_id, artwork_id, basis_key)
+    WHERE status = 'active';
+
+-- One clearance covers one continuously valid evidence basis for one artwork
+-- under one incident.  Expired rows are retained as an audit trail.
+CREATE TABLE IF NOT EXISTS water_incident_releases (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id      INTEGER NOT NULL REFERENCES water_incidents(id),
+    artwork_id       INTEGER NOT NULL REFERENCES artworks(id),
+    basis_row_id     INTEGER NOT NULL REFERENCES water_incident_bases(id),
+    basis_key        TEXT NOT NULL,
+    basis_generation INTEGER NOT NULL CHECK (basis_generation >= 1),
+    status           TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active', 'expired')),
+    confirmed_by     TEXT NOT NULL,
+    expired_reason   TEXT,
+    created_at       TEXT NOT NULL,
+    expired_at       TEXT,
+    UNIQUE(incident_id, artwork_id, basis_row_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_water_active_release_per_basis
+    ON water_incident_releases(basis_row_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS ix_water_releases_pair
+    ON water_incident_releases(incident_id, artwork_id, status);
 """
 
 # Columns added after the first release; applied lazily so existing database

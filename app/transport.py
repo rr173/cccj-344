@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .errors import DomainError
-from . import service
+from . import incidents, service
 
 # Segment states that still occupy wall-clock time on the paper.
 _LIVE_SEGMENT_STATUSES = ("reserved", "open")
@@ -775,6 +775,9 @@ def confirm_shipment(
         return replay
 
     require_enrolled(conn, artwork_id)
+    # A pending leak inspection blocks new physical departure.  An already
+    # shipped object remains receivable: receipt has no analogous guard.
+    incidents.ensure_not_blocked(conn, artwork_id, "实际发运")
     trip = get_trip(conn, trip_id)
     if shipped_minute != trip["depart_minute"]:
         raise DomainError(
@@ -827,6 +830,7 @@ def confirm_shipment(
            VALUES (?,?,?, 'shipment', ?, ?, ?)""",
         (artwork_id, trip["origin_museum"], shipped_minute, booking["id"], confirmed_by, now),
     )
+    incidents.expire_stale_releases(conn, artwork_id=artwork_id)
     _remember_idempotent(conn, request_key, "shipment", shipment_id, payload)
     return serialize_handover(conn, shipment_id=shipment_id)
 
@@ -898,6 +902,7 @@ def confirm_receipt(
             now,
         ),
     )
+    incidents.expire_stale_releases(conn, artwork_id=artwork_id)
     _remember_idempotent(conn, request_key, "receipt", receipt_id, payload)
     return serialize_handover(conn, receipt_id=receipt_id)
 

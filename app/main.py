@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import deposits, service, transport
+from . import deposits, incidents, service, transport
 from .config import Settings
 from .db import Database
 from .errors import DomainError
@@ -29,6 +29,9 @@ from .models import (
     ShipmentRequest,
     ShortenRequest,
     TripCreate,
+    WaterIncidentCreate,
+    WaterIncidentRangeUpdate,
+    WaterIncidentReleaseRequest,
 )
 
 
@@ -42,7 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database.init()
         yield
 
-    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.2", lifespan=lifespan)
+    app = FastAPI(title="Museum Tour Exposure Ledger", version="1.3", lifespan=lifespan)
     app.state.database = database
     app.state.gateway = gateway
 
@@ -340,6 +343,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             received_minute=body.received_minute,
             confirmed_by=body.confirmed_by,
         )
+
+    # -- water-leak incident isolation --------------------------------------
+
+    @app.post("/water-incidents", status_code=201)
+    def create_water_incident(body: WaterIncidentCreate, conn=Depends(write_conn)):
+        return incidents.create_incident(
+            conn,
+            incident_number=body.incident_number,
+            museum=body.museum,
+            start_minute=body.start_minute,
+            end_minute=body.end_minute,
+            registered_by=body.registered_by,
+        )
+
+    @app.get("/water-incidents")
+    def read_water_incidents(conn=Depends(get_conn)):
+        return incidents.list_incidents(conn)
+
+    @app.get("/water-incidents/{incident_id}")
+    def read_water_incident(incident_id: int, conn=Depends(get_conn)):
+        return incidents.incident_query(conn, incident_id)
+
+    @app.put("/water-incidents/{incident_id}/range")
+    def update_water_incident_range(
+        incident_id: int, body: WaterIncidentRangeUpdate, conn=Depends(write_conn)
+    ):
+        return incidents.revise_incident(
+            conn,
+            incident_id,
+            start_minute=body.start_minute,
+            end_minute=body.end_minute,
+            registered_by=body.registered_by,
+        )
+
+    @app.post("/water-incidents/{incident_id}/releases", status_code=201)
+    def release_water_incident_basis(
+        incident_id: int, body: WaterIncidentReleaseRequest, conn=Depends(write_conn)
+    ):
+        # Resolve the artwork through the basis id in the current query.  A
+        # stale/unknown id is rejected before any release row is written.
+        incidents.parse_basis_identifier(body.basis_id)
+        # Materialise current identifiers in this write transaction, then find
+        # the supplied basis.  A stale/unknown id is rejected before a release.
+        query = incidents.incident_query(conn, incident_id)
+        artwork_id = next(
+            (
+                basis["artwork_id"]
+                for item in query["artworks"]
+                for basis in item["bases"]
+                if basis["basis_id"] == body.basis_id
+            ),
+            None,
+        )
+        if artwork_id is None:
+            raise DomainError(409, "待检依据已过期或当前不再命中，不能凭该标识放行")
+        return incidents.confirm_release(
+            conn,
+            incident_id=incident_id,
+            artwork_id=artwork_id,
+            basis_id=body.basis_id,
+            confirmed_by=body.confirmed_by,
+        )
+
+    @app.get("/artworks/{artwork_id}/water-incidents")
+    def read_artwork_water_incidents(artwork_id: int, conn=Depends(get_conn)):
+        return incidents.artwork_incidents(conn, artwork_id)
 
     return app
 

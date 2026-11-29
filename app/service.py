@@ -595,9 +595,10 @@ def open_segment(
     # reservation's fixed museum, while the paper is physically held there, and
     # never before the latest physical custody fact.  Non-managed artworks keep
     # their original behaviour (venue stays optional and ignored).
-    from . import transport
+    from . import incidents, transport
 
     if transport.is_enrolled(conn, segment["artwork_id"]):
+        incidents.ensure_not_blocked(conn, segment["artwork_id"], "开柜")
         if not venue:
             raise DomainError(422, "受管纸本开柜必须提供场馆")
         reservation = conn.execute(

@@ -156,3 +156,39 @@ class ReceiptRequest(BaseModel):
     trip_id: int
     received_minute: int
     confirmed_by: str = Field(min_length=1)
+
+
+# ---------------------------------------------------------------------------
+# water-leak incident isolation
+# ---------------------------------------------------------------------------
+
+
+class WaterIncidentCreate(BaseModel):
+    incident_number: str = Field(min_length=1)
+    museum: str = Field(min_length=1)
+    start_minute: int
+    end_minute: int
+    registered_by: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.end_minute <= self.start_minute:
+            raise ValueError("end_minute must be greater than start_minute")
+        return self
+
+
+class WaterIncidentRangeUpdate(BaseModel):
+    start_minute: int
+    end_minute: int
+    registered_by: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.end_minute <= self.start_minute:
+            raise ValueError("end_minute must be greater than start_minute")
+        return self
+
+
+class WaterIncidentReleaseRequest(BaseModel):
+    basis_id: str = Field(min_length=1)
+    confirmed_by: str = Field(min_length=1)
